@@ -1,0 +1,219 @@
+plugins {
+	id 'fabric-loom' version "${loom_version}"
+	id 'maven-publish'
+}
+
+import org.gradle.jvm.toolchain.JavaLanguageVersion
+
+version = '1.0.0'
+group = 'cataclysm.ru'
+
+
+repositories {
+    mavenCentral()
+}
+
+def baritoneLocalJar = file("libs/baritone-api-fabric-1.15.0-4-g67ba6869.jar")
+def netherPathfinderJar = file("libs/nether-pathfinder-1.4.1.jar")
+def figuraLocalJar = fileTree(dir: "libs", include: "figura-*.jar").files.sort().find { true }
+def figuraNestedDir
+def figuraNestedJars = []
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	mappings loom.officialMojangMappings()
+
+	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	compileOnly 'org.projectlombok:lombok:1.18.38'
+	annotationProcessor 'org.projectlombok:lombok:1.18.38'
+	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+
+	def baritoneJar = file("libs/baritone-api-fabric-1.15.0-4-g67ba6869.jar")
+	def netherPfJar = file("libs/nether-pathfinder-1.4.1.jar")
+	if (baritoneJar.exists()) {
+		modImplementation files(baritoneJar)
+	} else {
+		logger.warn("Baritone jar missing: ${baritoneJar.absolutePath}")
+	}
+
+	if (figuraLocalJar != null) {
+		modImplementation files(figuraLocalJar)
+		modLocalRuntime files(figuraLocalJar)
+
+		def figuraNestedNames = [
+				"luaj-core-3.0.8-figura.jar",
+				"luaj-jse-3.0.8-figura.jar",
+				"nv-websocket-client-2.14.jar"
+		]
+		figuraNestedDir = project.layout.buildDirectory.dir("figura-nested").get().asFile
+		figuraNestedDir.mkdirs()
+		figuraNestedJars = []
+		java.nio.file.FileSystems.newFileSystem(figuraLocalJar.toPath(), Map.of()).withCloseable { fs ->
+			figuraNestedNames.each { name ->
+				def source = fs.getPath("META-INF/jars/" + name)
+				if (!java.nio.file.Files.exists(source)) {
+					logger.warn("Figura nested jar not found: ${name}")
+					return
+				}
+				def target = new File(figuraNestedDir, name)
+				if (!target.exists() || target.length() != java.nio.file.Files.size(source)) {
+					java.nio.file.Files.copy(source, target.toPath(),
+							java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+				}
+				figuraNestedJars << target
+			}
+		}
+		figuraNestedJars.each { modLocalRuntime files(it) }
+		logger.lifecycle("Figura on classpath: ${figuraLocalJar.name} (+${figuraNestedJars.size()} nested libs)")
+	} else {
+		logger.warn("Figura jar missing in libs/ — cosmetics avatars will be unavailable")
+	}
+	if (netherPfJar.exists()) {
+		modLocalRuntime files(netherPfJar)
+	} else {
+		logger.warn("nether-pathfinder missing: ${netherPfJar.absolutePath}")
+	}
+}
+
+tasks.named('remapJar').configure {
+	doLast {
+		if (!baritoneLocalJar.exists()) {
+			logger.warn("Skip nesting Baritone — jar not found")
+			return
+		}
+		if (!netherPathfinderJar.exists()) {
+			java.nio.file.FileSystems.newFileSystem(baritoneLocalJar.toPath(), Map.of()).withCloseable { bfs ->
+				def nested = bfs.getPath("META-INF/jars/nether-pathfinder-1.4.1.jar")
+				if (java.nio.file.Files.exists(nested)) {
+					java.nio.file.Files.createDirectories(netherPathfinderJar.toPath().parent)
+					java.nio.file.Files.copy(nested, netherPathfinderJar.toPath(),
+							java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+					logger.lifecycle("Extracted nether-pathfinder from Baritone → libs/")
+				}
+			}
+		}
+
+		def outJar = archiveFile.get().asFile
+		def toNest = [
+				"baritone-api-fabric-1.15.0-4-g67ba6869.jar": baritoneLocalJar,
+				"nether-pathfinder-1.4.1.jar"              : netherPathfinderJar
+		]
+		if (figuraLocalJar != null) {
+			toNest[figuraLocalJar.name] = figuraLocalJar
+			figuraNestedJars.each { nested ->
+				toNest[nested.name] = nested
+			}
+		}
+		java.nio.file.FileSystems.newFileSystem(outJar.toPath(), Map.of("create", "false")).withCloseable { fs ->
+			def jarsArrPaths = [] as List<String>
+			toNest.each { name, src ->
+				if (src == null || !src.exists()) {
+					logger.warn("Missing nest jar: ${name}")
+					return
+				}
+				def nestedPath = "META-INF/jars/" + name
+				def dest = fs.getPath(nestedPath)
+				java.nio.file.Files.createDirectories(dest.parent)
+				java.nio.file.Files.copy(src.toPath(), dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+				jarsArrPaths << nestedPath
+				logger.lifecycle("Nested ${name} → ${nestedPath}")
+			}
+
+			def fmj = fs.getPath("fabric.mod.json")
+			if (java.nio.file.Files.exists(fmj)) {
+				def text = java.nio.file.Files.readString(fmj)
+				def gson = new com.google.gson.GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
+				def json = com.google.gson.JsonParser.parseString(text).getAsJsonObject()
+				def jars = json.has("jars") && json.get("jars").isJsonArray()
+						? json.getAsJsonArray("jars")
+						: new com.google.gson.JsonArray()
+				jarsArrPaths.each { nestedPath ->
+					boolean already = false
+					jars.forEach { el ->
+						if (el.isJsonObject() && el.getAsJsonObject().has("file")
+								&& nestedPath == el.getAsJsonObject().get("file").getAsString()) {
+							already = true
+						}
+					}
+					if (!already) {
+						def entry = new com.google.gson.JsonObject()
+						entry.addProperty("file", nestedPath)
+						jars.add(entry)
+					}
+				}
+				json.add("jars", jars)
+				java.nio.file.Files.writeString(fmj, gson.toJson(json))
+			}
+		}
+	}
+}
+
+loom {
+	runs {
+		client {
+			programArgs "--username", "Toffixxx"
+			vmArgs "-Xmx8G", "-Xms2G", "-XX:+UseG1GC", "-XX:MaxMetaspaceSize=1G"
+		}
+	}
+}
+
+processResources {
+	def resourceProperties = [
+		version             : project.version,
+		minecraft_dependency: project.minecraft_version
+	]
+	inputs.properties(resourceProperties)
+
+	filesMatching("fabric.mod.json") {
+		expand resourceProperties
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 21
+	it.options.encoding = "UTF-8"
+}
+
+tasks.withType(JavaExec).configureEach {
+	javaLauncher = javaToolchains.launcherFor {
+		languageVersion = JavaLanguageVersion.of(21)
+	}
+	jvmArgs "-Xmx8G", "-Xms2G"
+	doFirst {
+		def metadata = javaLauncher.get().metadata
+		if (metadata.vendor.toString().toLowerCase(Locale.ROOT).contains('jetbrains')) {
+			jvmArgs('-XX:+AllowEnhancedClassRedefinition')
+		}
+	}
+}
+
+java {
+	toolchain {
+		languageVersion = JavaLanguageVersion.of(21)
+	}
+
+	withSourcesJar()
+
+	sourceCompatibility = JavaVersion.VERSION_21
+	targetCompatibility = JavaVersion.VERSION_21
+}
+
+jar {
+	def projectName = project.name
+	inputs.property "projectName", projectName
+
+	from("LICENSE") {
+		rename { "${it}_$projectName"}
+	}
+}
+
+publishing {
+	publications {
+		create("mavenJava", MavenPublication) {
+			from components.java
+		}
+	}
+
+	repositories {
+	}
+}
